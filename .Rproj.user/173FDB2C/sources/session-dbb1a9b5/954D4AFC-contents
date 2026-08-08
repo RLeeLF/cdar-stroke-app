@@ -1,0 +1,317 @@
+###--------------------------------------------------------------------------###
+###  Certified Data Analytics using R (CDAR) 2026
+###  Course 1 · Module 6 · Day 3
+###  Step 1 of 3: Turn the .RDS artifact into a portable model card
+###
+###  Lecture Note · Prof. Sungjong ROH (talktoroh.com)
+###  Lee Kong Chian School of Business · SMU · sroh@smu.edu.sg
+###--------------------------------------------------------------------------###
+
+# WHAT THIS SCRIPT DOES ----
+#
+# Team, the .RDS you have been running locally is an R object graph. It holds
+# a fitted tidymodels workflow: a prepped recipe plus an xgboost booster. To
+# call predict() on it you need R, tidymodels, and xgboost installed and
+# running. Vercel has none of those, and never will.
+#
+# So we do not ship the object. We ship the ARITHMETIC the object performs.
+#
+# Everything a prediction needs is a number we can write down:
+#
+#   * three Box-Cox lambdas       (one per numeric predictor)
+#   * three means and three SDs   (the normalisation constants)
+#   * the dummy-column layout     (which factor level maps to which column)
+#   * 500 decision trees          (split feature, threshold, child pointers)
+#   * one base score and one link (binary:logistic)
+#
+# Write those to JSON and any language on earth can reproduce the prediction.
+# That JSON is the "model card". It is the deployment artifact.
+
+# 1. SETUP ----
+
+if (!requireNamespace("pacman", quietly = TRUE)) install.packages("pacman")
+pacman::p_load(tidyverse, tidymodels, xgboost, jsonlite, recipes, workflows, hardhat)
+
+ART_PATH  <- "Saving_millions_at_a_time.RDS"   # adjust if you run from elsewhere
+OUT_DIR   <- file.path("m6_day3_stroke_ts", "app", "src", "model")
+CARD_PATH <- file.path(OUT_DIR, "model_card.json")
+
+if (!file.exists(ART_PATH)) {
+  stop("Team - cannot find '", ART_PATH, "'. Run this from the scripts/ folder.")
+}
+
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+art <- readRDS(ART_PATH)
+wf  <- art$workflow
+
+cat("Artifact loaded.  Winner:", art$best_id,
+    " | trained:", art$trained_on, "\n")
+
+# 2. PULL THE PREPPED RECIPE CONSTANTS ----
+#
+# The recipe stored inside the workflow's $pre$actions slot is the RECIPE AS
+# WRITTEN - a set of instructions with empty parameter slots. The one with the
+# estimated numbers in it lives in the mold. extract_recipe(estimated = TRUE)
+# is the accessor that gets you the trained version. Reaching for the wrong
+# one is why students see NULL where they expected lambdas.
+
+prepped <- workflows::extract_recipe(wf, estimated = TRUE)
+
+get_step <- function(rec, cls) {
+  hit <- Filter(function(s) inherits(s, cls), rec$steps)
+  if (length(hit) == 0) NULL else hit[[1]]
+}
+
+bc   <- get_step(prepped, "step_BoxCox")
+nrm  <- get_step(prepped, "step_normalize")
+zv   <- get_step(prepped, "step_zv")
+
+boxcox_lambdas <- as.list(bc$lambdas)
+norm_means     <- as.list(nrm$means)
+norm_sds       <- as.list(nrm$sds)
+zv_removed     <- if (is.null(zv$removals)) character(0) else zv$removals
+
+stopifnot(length(zv_removed) == 0)   # if this ever trips, the layout below changes
+
+cat("Box-Cox lambdas :", paste(names(boxcox_lambdas), round(unlist(boxcox_lambdas), 6),
+                               sep = "=", collapse = "  "), "\n")
+
+# 3. THE DUMMY LAYOUT ----
+#
+# step_dummy() drops the FIRST level of each factor as the reference category
+# and makes one 0/1 column for every remaining level. It also runs the level
+# names through make.names(), which is why "Self-employed" becomes
+# "Self.employed" and "never smoked" becomes "never.smoked".
+#
+# We do not guess that mapping. We rebuild it from the schema and then ASSERT
+# that it matches the model matrix the booster was actually trained on. If the
+# assertion fails, the export stops rather than shipping a silent mismatch.
+
+schema        <- art$input_schema
+feature_order <- colnames(wf$pre$mold$predictors)
+
+numeric_vars <- names(schema)[vapply(schema, function(s) s$type == "numeric", logical(1))]
+factor_vars  <- names(schema)[vapply(schema, function(s) s$type == "factor",  logical(1))]
+
+dummy_map <- lapply(factor_vars, function(v) {
+  lv <- schema[[v]]$levels
+  list(
+    variable  = v,
+    reference = lv[1],                                   # dropped level
+    levels    = lv[-1],                                  # levels that get a column
+    columns   = paste0(v, "_", make.names(lv[-1]))       # the column each one sets to 1
+  )
+})
+names(dummy_map) <- factor_vars
+
+expected_cols <- c(numeric_vars, unlist(lapply(dummy_map, `[[`, "columns"), use.names = FALSE))
+
+if (!setequal(expected_cols, feature_order)) {
+  stop("Dummy layout does not match the trained model matrix.\n",
+       "  reconstructed: ", paste(sort(expected_cols),  collapse = ", "), "\n",
+       "  actual       : ", paste(sort(feature_order), collapse = ", "))
+}
+cat("Dummy layout reconciled against the trained model matrix.  OK\n")
+
+# 4. THE MISSING-VALUE CONVENTION - READ THIS TWICE ----
+#
+# Team, this is the trap that eats an afternoon.
+#
+# parsnip hands xgboost a SPARSE matrix (dgCMatrix). In a sparse matrix a zero
+# is not stored. XGBoost cannot tell "this value is zero" from "this value was
+# never supplied", so it treats every structural zero as MISSING and routes it
+# by the node's default_left flag instead of by the numeric comparison.
+#
+# That is why you will see splits like "ever_married_Yes < 2.00001" in the tree
+# dump. Read literally, every 0/1 value satisfies that test and the right child
+# would be unreachable. It is not unreachable: the 0 rows never reach the
+# comparison at all, because they arrive as missing.
+#
+# Consequence for the port: a one-hot 0 must be encoded as MISSING, not as 0.
+# Encode it as 0 and the deployed app disagrees with RStudio - quietly, with no
+# error, on every single patient.
+
+ZERO_IS_MISSING <- TRUE
+
+# 5. EXTRACT THE TREES ----
+#
+# xgb.save() to .json writes the booster in XGBoost's own serialisation format.
+# Each tree arrives as six parallel arrays indexed by node id. That is far more
+# compact than the nested xgb.dump() text, and it is the format we walk in
+# TypeScript.
+
+bst      <- workflows::extract_fit_engine(wf)
+tmp_json <- tempfile(fileext = ".json")
+invisible(xgboost::xgb.save(bst, tmp_json))
+raw <- jsonlite::fromJSON(tmp_json, simplifyVector = FALSE)
+
+learner       <- raw$learner
+xgb_features  <- unlist(learner$feature_names)
+objective     <- learner$objective$name
+base_score    <- as.numeric(gsub("\\[|\\]", "", learner$learner_model_param$base_score))
+
+stopifnot(identical(xgb_features, feature_order))
+stopifnot(objective == "binary:logistic")
+
+trees_raw <- raw$learner$gradient_booster$model$trees
+
+# I() again here: a boosted stump would give length-1 arrays, and one unboxed
+# scalar in the middle of 500 trees is a needle you do not want to look for.
+trees <- lapply(trees_raw, function(t) {
+  list(
+    left  = I(as.integer(unlist(t$left_children))),
+    right = I(as.integer(unlist(t$right_children))),
+    feat  = I(as.integer(unlist(t$split_indices))),    # 0-based index into feature_order
+    cond  = I(as.numeric(unlist(t$split_conditions))), # split threshold; LEAF VALUE at leaves
+    dleft = I(as.integer(unlist(t$default_left)))      # 1 = missing goes left
+  )
+})
+
+cat("Trees extracted :", length(trees),
+    " | nodes:", sum(vapply(trees, function(t) length(t$left), integer(1))), "\n")
+
+# 6. WRITE THE MODEL CARD ----
+#
+# ONE MORE TRAP, TEAM. jsonlite's auto_unbox = TRUE turns a length-1 vector
+# into a bare JSON scalar. That is what you want for trained_on; it is a
+# disaster for levels. A binary factor has exactly one non-reference level, so
+#
+#     levels = c("Yes")     ->     "levels": "Yes"          (a string)
+#
+# instead of ["Yes"] (an array). JavaScript then indexes into the STRING and
+# the lookup fails silently - no exception, just a wrong answer. In our first
+# run this broke every patient whose binary factors were off the reference
+# level: 286 of 300, all understating the risk.
+#
+# I() marks a vector as "keep this an array whatever its length".
+
+arr <- function(x) I(unname(x))
+
+card <- list(
+  meta = list(
+    course        = "CDAR 2026 · C1M6 Day 3",
+    source_rds    = ART_PATH,
+    trained_on    = art$trained_on,
+    winning_id    = art$best_id,
+    exported_on   = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
+    class_balance = art$class_balance,
+    metrics       = art$final_metrics %>% select(.metric, .estimate),
+    vip_top       = art$vip_data %>% slice_head(n = 6)
+  ),
+
+  schema = lapply(schema, function(s) {
+    if (!is.null(s$levels)) s$levels <- arr(s$levels)
+    s
+  }),
+  suggested_threshold = art$suggested_threshold,
+
+  preprocess = list(
+    numeric_vars    = arr(numeric_vars),
+    factor_vars     = arr(factor_vars),
+    boxcox_lambdas  = boxcox_lambdas,
+    normalize_means = norm_means,
+    normalize_sds   = norm_sds,
+    dummy_map       = unname(lapply(dummy_map, function(d) list(
+      variable  = d$variable,
+      reference = d$reference,
+      levels    = arr(d$levels),
+      columns   = arr(d$columns)
+    ))),
+    feature_order   = arr(feature_order),
+    zero_is_missing = ZERO_IS_MISSING
+  ),
+
+  model = list(
+    objective  = objective,
+    base_score = base_score,
+    n_trees    = length(trees),
+    trees      = trees
+  )
+)
+
+jsonlite::write_json(card, CARD_PATH, auto_unbox = TRUE, digits = NA, null = "null")
+
+cat("Model card written:", CARD_PATH,
+    sprintf(" (%.0f KB)", file.size(CARD_PATH) / 1024), "\n")
+
+# 7. PARITY FIXTURES ----
+#
+# Team, never trust a port you have not measured. We generate random patients,
+# score them with the REAL workflow in R, and save both the inputs and the R
+# answers. The TypeScript scorer must reproduce those answers. If it does not,
+# the build fails and nothing ships.
+
+set.seed(2026)
+N <- 2000
+
+rand_patients <- tibble(
+  gender            = factor(sample(schema$gender$levels,         N, TRUE),
+                             levels = schema$gender$levels),
+  age               = round(runif(N, schema$age$min, schema$age$max), 1),
+  hypertension      = factor(sample(schema$hypertension$levels,   N, TRUE),
+                             levels = schema$hypertension$levels),
+  heart_disease     = factor(sample(schema$heart_disease$levels,  N, TRUE),
+                             levels = schema$heart_disease$levels),
+  ever_married      = factor(sample(schema$ever_married$levels,   N, TRUE),
+                             levels = schema$ever_married$levels),
+  work_type         = factor(sample(schema$work_type$levels,      N, TRUE),
+                             levels = schema$work_type$levels),
+  Residence_type    = factor(sample(schema$Residence_type$levels, N, TRUE),
+                             levels = schema$Residence_type$levels),
+  avg_glucose_level = round(runif(N, schema$avg_glucose_level$min,
+                                     schema$avg_glucose_level$max), 2),
+  bmi               = round(runif(N, schema$bmi$min, schema$bmi$max), 1),
+  smoking_status    = factor(sample(schema$smoking_status$levels, N, TRUE),
+                             levels = schema$smoking_status$levels)
+)
+
+# Random draws will not land on a slider's end stop, and end stops are exactly
+# where a port breaks. Add the corners explicitly: every factor at its
+# reference level, every factor at its last level, and the numeric range ends.
+corner <- function(pick, num) tibble(
+  gender            = factor(pick(schema$gender$levels),         levels = schema$gender$levels),
+  age               = num(schema$age),
+  hypertension      = factor(pick(schema$hypertension$levels),   levels = schema$hypertension$levels),
+  heart_disease     = factor(pick(schema$heart_disease$levels),  levels = schema$heart_disease$levels),
+  ever_married      = factor(pick(schema$ever_married$levels),   levels = schema$ever_married$levels),
+  work_type         = factor(pick(schema$work_type$levels),      levels = schema$work_type$levels),
+  Residence_type    = factor(pick(schema$Residence_type$levels), levels = schema$Residence_type$levels),
+  avg_glucose_level = num(schema$avg_glucose_level),
+  bmi               = num(schema$bmi),
+  smoking_status    = factor(pick(schema$smoking_status$levels), levels = schema$smoking_status$levels)
+)
+
+edge_cases <- bind_rows(
+  corner(function(l) l[1],            function(s) s$min),      # all reference, all floor
+  corner(function(l) l[length(l)],    function(s) s$max),      # all last level, all ceiling
+  corner(function(l) l[1],            function(s) s$max),
+  corner(function(l) l[length(l)],    function(s) s$min),
+  corner(function(l) l[1],            function(s) s$median)
+)
+
+rand_patients <- bind_rows(rand_patients, edge_cases)
+N <- nrow(rand_patients)
+
+r_probs <- predict(wf, rand_patients, type = "prob")$.pred_Yes
+
+fixtures <- list(
+  generated_on = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
+  n            = N,
+  tolerance    = 1e-6,
+  cases        = lapply(seq_len(N), function(i) {
+    list(
+      input = as.list(rand_patients[i, ]) %>% lapply(function(x) as.character(x[[1]])),
+      raw   = as.list(rand_patients[i, ]),
+      r_prob_yes = r_probs[i]
+    )
+  })
+)
+
+fx_path <- file.path(OUT_DIR, "parity_fixtures.json")
+jsonlite::write_json(fixtures, fx_path, auto_unbox = TRUE, digits = NA)
+
+cat("Parity fixtures written:", fx_path, " (", N, "patients )\n")
+cat("R probability range:", sprintf("%.4f - %.4f", min(r_probs), max(r_probs)), "\n")
+
+# Thank you for working with the Script ----
